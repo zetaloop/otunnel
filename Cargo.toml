@@ -40,6 +40,7 @@ cap-std = { version = "4.0.3", optional = true }
 clap = { version = "4.6.10", features = ["env"], optional = true }
 clap_complete = { version = "4.6.12", optional = true }
 csv = { version = "1.4.0", optional = true }
+dns-lookup = "4.0.2"
 eventsource-stream = "0.2.3"
 futures-util = "0.3.34"
 hmac = "0.13.0"

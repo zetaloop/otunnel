@@ -41,6 +41,7 @@ impl<T: AsyncRead + AsyncWrite + Send + Unpin> Io for T {}
 pub struct Options<'a> {
     pub proxy: Option<&'a str>,
     pub direct: bool,
+    pub dns_errors: bool,
     pub socket: Option<&'a str>,
     pub ca_bundle: Option<&'a str>,
     pub client_cert: Option<&'a str>,
@@ -123,15 +124,18 @@ impl Http {
         let builder = |mut tls: ClientConfig| {
             tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
             let route = proxy.clone();
-            reqwest::Client::builder()
+            let mut client = reqwest::Client::builder()
                 .tls_backend_preconfigured(tls)
                 .redirect(reqwest::redirect::Policy::none())
                 .retry(reqwest::retry::never())
                 .no_proxy()
                 .proxy(reqwest::Proxy::custom(move |url| {
                     route.select(url).ok().flatten().cloned()
-                }))
-                .build()
+                }));
+            if options.dns_errors {
+                client = client.dns_resolver(Arc::new(Resolver));
+            }
+            client.build()
         };
         let public = builder(public_tls)?;
         let client = if options.client_cert.is_some() {
@@ -258,6 +262,26 @@ impl Http {
             url = next;
         }
         unreachable!()
+    }
+}
+
+struct Resolver;
+impl reqwest::dns::Resolve for Resolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        Box::pin(async move {
+            let addresses = tokio::task::spawn_blocking(move || {
+                let hints = dns_lookup::AddrInfoHints {
+                    socktype: dns_lookup::SockType::Stream.into(),
+                    ..Default::default()
+                };
+                dns_lookup::getaddrinfo(Some(name.as_str()), None, Some(hints))?
+                    .map(|address| address.map(|address| address.sockaddr))
+                    .collect::<io::Result<Vec<_>>>()
+                    .map_err(dns_lookup::LookupError::from)
+            })
+            .await??;
+            Ok(Box::new(addresses.into_iter()) as reqwest::dns::Addrs)
+        })
     }
 }
 

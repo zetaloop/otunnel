@@ -144,7 +144,15 @@ pub(super) async fn probe(transport: &dyn Transport, wait: Duration, tools: bool
                                 std::io::ErrorKind::ConnectionRefused
                                     | std::io::ErrorKind::NotFound
                             )
-                        })
+                        }) || cause
+                            .downcast_ref::<dns_lookup::LookupError>()
+                            .is_some_and(|error| {
+                                matches!(
+                                    error.kind(),
+                                    dns_lookup::LookupErrorKind::NoName
+                                        | dns_lookup::LookupErrorKind::NoData
+                                )
+                            })
                     })
         });
         if !retry {

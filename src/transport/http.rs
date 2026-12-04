@@ -66,6 +66,7 @@ impl HttpTransport {
             url.clone(),
             Options {
                 proxy,
+                dns_errors: server.channel == "main" && !mcp.startup_wait_timeout.0.is_zero(),
                 socket: server.unix_socket.as_deref(),
                 ca_bundle: config.ca_bundle.as_deref(),
                 client_cert: server.client_cert.as_deref().or(mcp.client_cert.as_deref()),
