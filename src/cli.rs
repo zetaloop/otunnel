@@ -53,6 +53,13 @@ const SETTINGS: &[(&str, &str, &str, Kind, &str)] = &[
         "OpenAI tunnel identifier",
     ),
     (
+        "control-plane.exit-on-required-upgrade",
+        "CONTROL_PLANE_EXIT_ON_REQUIRED_UPGRADE",
+        "/control_plane/exit_on_required_upgrade",
+        Boolean,
+        "Exit if the service requires a client upgrade at startup",
+    ),
+    (
         "control-plane.aws-identity-provider-id",
         "CONTROL_PLANE_AWS_IDENTITY_PROVIDER_ID",
         "/control_plane/aws_identity_provider_id",
@@ -544,10 +551,7 @@ fn argument(name: &'static str, kind: Kind) -> Arg {
         Boolean => argument
             .num_args(0..=1)
             .require_equals(true)
-            .default_missing_value("true")
-            .value_parser([
-                "1", "t", "T", "TRUE", "true", "True", "0", "f", "F", "FALSE", "false", "False",
-            ]),
+            .default_missing_value("true"),
         List | Origins | Headers | Servers | Commands | Targets => {
             argument.action(ArgAction::Append)
         }
@@ -906,6 +910,13 @@ fn load(matches: &ArgMatches) -> Result<Config> {
                     .parse::<u64>()
                     .with_context(|| format!("--{name} requires an unsigned integer"))?
             ),
+            Boolean
+                if *name == "control-plane.exit-on-required-upgrade"
+                    && origin == Some(clap::parser::ValueSource::EnvVariable)
+                    && arguments[0].is_empty() =>
+            {
+                json!(false)
+            }
             Boolean => json!(boolean(&arguments[0]).map_err(anyhow::Error::msg)?),
             List if *name == "control-plane.poll-channel" => json!(
                 arguments

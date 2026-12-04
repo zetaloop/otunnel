@@ -536,6 +536,7 @@ settings!(ControlPlane {
     url_path: Option<String> = None,
     tunnel_base_path: Option<String> = None,
     tunnel_id: String = String::new(),
+    exit_on_required_upgrade: bool = false,
     api_key: String = String::new(),
     aws_identity_provider_id: String = String::new(),
     aws_service_account_id: String = String::new(),

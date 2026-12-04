@@ -471,6 +471,12 @@ pub(super) async fn status(State(monitor): State<Monitor>) -> Json<Value> {
     value["channels"] = json!(channels);
     if let Some(metadata) = &state.control.metadata {
         value["tunnel_metadata"] = json!({"ID":metadata["id"].as_str().unwrap_or_default(),"Name":metadata["name"].as_str().unwrap_or_default(),"Description":metadata["description"].as_str().unwrap_or_default()});
+        if let Some(release) = metadata
+            .get("client_release")
+            .filter(|release| release.is_object())
+        {
+            value["tunnel_metadata"]["client_release"] = release.clone();
+        }
     }
     if let Some(error) = &state.metadata_error {
         value["tunnel_metadata_error"] = json!(error);

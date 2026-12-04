@@ -2,7 +2,10 @@ use std::{fmt, time::Duration};
 
 use anyhow::{Context, Result};
 use serde::Serialize;
-use tokio::time::{Instant, timeout_at};
+use tokio::{
+    sync::watch,
+    time::{Instant, timeout, timeout_at},
+};
 
 use super::{Snapshot, Tunnel};
 use crate::{
@@ -151,6 +154,78 @@ pub(super) async fn probe(transport: &dyn Transport, wait: Duration, tools: bool
         tokio::time::sleep_until(deadline.map_or(next, |end| end.min(next))).await;
         backoff = (backoff * 2).min(Duration::from_secs(if deadline.is_some() { 1 } else { 30 }));
     }
+}
+
+pub(super) async fn metadata(
+    control: &control::Control,
+    state: &watch::Sender<Snapshot>,
+    exit_on_required_upgrade: bool,
+) -> Result<()> {
+    let result = if exit_on_required_upgrade {
+        match timeout(Duration::from_secs(2), control.metadata()).await {
+            Ok(result) => result,
+            Err(error) => Err(error).context("tunnel metadata request timed out"),
+        }
+    } else {
+        control.metadata().await
+    };
+    let metadata = match result {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(%error, "tunnel metadata unavailable");
+            state.send_modify(|state| state.metadata_error = Some(format!("{error:#}")));
+            return Ok(());
+        }
+    };
+    let release = &metadata["client_release"];
+    let Some(upgrade @ ("recommended" | "required")) = release["upgrade"].as_str() else {
+        return Ok(());
+    };
+    let exit = exit_on_required_upgrade && upgrade == "required";
+    let action = if exit { "exit" } else { "continue" };
+    control.metrics.increment(
+        "controlplane",
+        "tunnel_client_upgrade_guidance_total",
+        &[("upgrade", upgrade), ("action", action)],
+    );
+    let latest = &release["latest_stable"];
+    let current = &release["current"];
+    let latest_stable_version = latest["version"].as_str().unwrap_or_default();
+    let latest_stable_released_at = latest["released_at"].as_str().unwrap_or_default();
+    let current_version = current["version"].as_str();
+    let current_released_at = current["released_at"].as_str();
+    if upgrade == "required" {
+        tracing::error!(
+            upgrade,
+            action,
+            latest_stable_version,
+            latest_stable_released_at,
+            current_version,
+            current_released_at,
+            "tunnel-client upgrade required"
+        );
+    } else {
+        tracing::warn!(
+            upgrade,
+            action,
+            latest_stable_version,
+            latest_stable_released_at,
+            current_version,
+            current_released_at,
+            "tunnel-client upgrade recommended"
+        );
+    }
+    if exit {
+        anyhow::bail!(
+            "tunnel-client upgrade required: install {} before restarting",
+            if latest_stable_version.is_empty() {
+                "the latest stable release"
+            } else {
+                latest_stable_version
+            }
+        );
+    }
+    Ok(())
 }
 
 impl Tunnel {
@@ -306,18 +381,16 @@ impl Tunnel {
                 state.send_modify(|state| state.finish_catalog(catalog));
             });
         }
-        let control = self.control.clone();
-        let state = self.state.clone();
-        let stop = self.stop.clone();
-        self.observers.spawn(async move {
-            let result = tokio::select! {
-                result = control.metadata() => result,
-                () = stop.cancelled() => return,
-            };
-            if let Err(error) = result {
-                tracing::warn!(%error, "tunnel metadata unavailable");
-                state.send_modify(|state| state.metadata_error = Some(format!("{error:#}")));
-            }
-        });
+        if !self.config.control_plane.exit_on_required_upgrade {
+            let control = self.control.clone();
+            let state = self.state.clone();
+            let stop = self.stop.clone();
+            self.observers.spawn(async move {
+                tokio::select! {
+                    _ = metadata(&control, &state, false) => (),
+                    () = stop.cancelled() => (),
+                }
+            });
+        }
     }
 }

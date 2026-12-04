@@ -397,7 +397,12 @@ impl Tunnel {
                 .validate_with_channels(self.bindings.keys().cloned())?;
             tokio::select! {
                 () = shutdown.cancelled() => return Ok(()),
-                result = self.prepare(false) => result?,
+                result = async {
+                    if self.config.control_plane.exit_on_required_upgrade {
+                        startup::metadata(&self.control, &self.state, true).await?;
+                    }
+                    self.prepare(false).await
+                } => result?,
             }
             self.observe();
             self.state.send_modify(|state| {
@@ -440,6 +445,7 @@ impl Tunnel {
         let mut queued = std::collections::VecDeque::new();
         let mut requests: JoinSet<(String, Result<bool>)> = JoinSet::new();
         let mut connection = self.control.connection();
+        connection.mark_changed();
         let mut startup = self.state.subscribe();
         let wait = !self.config.mcp.startup_wait_timeout.0.is_zero()
             && bindings
