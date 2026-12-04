@@ -20,6 +20,20 @@ pub(super) fn validate_profile(config: &Config, raw: &Value) -> Result<()> {
             syntax(name, value)?;
         }
     }
+    if let Some(value) = config
+        .control_plane
+        .tunnel_base_path
+        .as_deref()
+        .map(str::trim)
+    {
+        if value.split_once(':').is_some_and(|(kind, _)| {
+            kind.eq_ignore_ascii_case("env") || kind.eq_ignore_ascii_case("file")
+        }) {
+            syntax("control_plane.tunnel_base_path", value)?;
+        } else {
+            super::tunnel_base_path(value)?;
+        }
+    }
     validate_headers(config, false)?;
     for server in &config.mcp.server_urls {
         syntax("mcp.server_urls.url", &server.url)?;
@@ -94,7 +108,7 @@ fn syntax(source: &str, value: &str) -> Result<()> {
     let Some((kind, reference)) = value.split_once(':') else {
         return Ok(());
     };
-    if kind == "env" {
+    if kind.eq_ignore_ascii_case("env") {
         let name = reference.trim();
         anyhow::ensure!(
             name.as_bytes()
@@ -105,7 +119,7 @@ fn syntax(source: &str, value: &str) -> Result<()> {
                     .all(|value| value.is_ascii_alphanumeric() || value == b'_'),
             "invalid {source} reference {value:?}: environment variable name is invalid"
         );
-    } else if kind == "file" {
+    } else if kind.eq_ignore_ascii_case("file") {
         anyhow::ensure!(
             !reference.trim().is_empty(),
             "invalid {source} reference {value:?}: file path is required"
@@ -158,7 +172,7 @@ pub(super) fn resolve_named(source: &str, value: &str) -> Result<String> {
     let Some((kind, name)) = value.split_once(':') else {
         return Ok(value.into());
     };
-    let resolved = if kind == "env" {
+    let resolved = if kind.eq_ignore_ascii_case("env") {
         let name = name.trim();
         anyhow::ensure!(
             !name.is_empty(),
@@ -174,7 +188,7 @@ pub(super) fn resolve_named(source: &str, value: &str) -> Result<String> {
             "invalid {source} reference {value:?}: environment variable {name:?} is empty"
         );
         resolved
-    } else if kind == "file" {
+    } else if kind.eq_ignore_ascii_case("file") {
         let name = name.trim();
         anyhow::ensure!(
             !name.is_empty(),
@@ -208,6 +222,13 @@ pub fn path(value: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn read(config: &mut Config) -> Result<()> {
+    config.control_plane.tunnel_base_path = config
+        .control_plane
+        .tunnel_base_path
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .map(|value| resolve_named("control_plane.tunnel_base_path", value))
+        .transpose()?;
     for (name, value) in [
         ("control_plane.base_url", &mut config.control_plane.base_url),
         ("control_plane.url_path", &mut config.control_plane.url_path),

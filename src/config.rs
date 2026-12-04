@@ -252,6 +252,7 @@ impl Config {
         self.validate_request_ids()?;
         reference::validate_headers(self, true)?;
         self.control_plane.base_url()?;
+        self.control_plane.tunnel_base_path()?;
         anyhow::ensure!(
             !self.tracing.enabled || !self.tracing.file.trim().is_empty(),
             "tracing.file is required when tracing.enabled is true"
@@ -533,6 +534,7 @@ settings!(ControlPlane {
     residency: Option<String> = None,
     base_url: Option<String> = None,
     url_path: Option<String> = None,
+    tunnel_base_path: Option<String> = None,
     tunnel_id: String = String::new(),
     api_key: String = String::new(),
     aws_identity_provider_id: String = String::new(),
@@ -550,6 +552,9 @@ settings!(ControlPlane {
     client_key: Option<String> = None,
 });
 impl ControlPlane {
+    pub(crate) fn tunnel_base_path(&self) -> Result<&str> {
+        tunnel_base_path(self.tunnel_base_path.as_deref().unwrap_or_default())
+    }
     pub(crate) fn workload_identity(&self) -> bool {
         !self.aws_identity_provider_id.is_empty() || !self.aws_service_account_id.is_empty()
     }
@@ -837,6 +842,37 @@ pub(crate) fn endpoint(base: &url::Url, prefix: &str, route: &str) -> Result<url
         .clear()
         .extend(segments);
     Ok(result)
+}
+
+fn tunnel_base_path(raw: &str) -> Result<&str> {
+    if raw.is_empty() {
+        return Ok("/v1/tunnels");
+    }
+    anyhow::ensure!(
+        raw.starts_with('/') && !raw.starts_with("//") && !raw.contains([' ', '?', '#']),
+        "invalid control-plane.tunnel-base-path: must be an absolute URL path without an authority, query, or fragment"
+    );
+    let decoded = percent_encoding::percent_decode_str(raw).decode_utf8_lossy();
+    anyhow::ensure!(
+        raw.split('%').skip(1).all(|escape| escape
+            .as_bytes()
+            .get(..2)
+            .is_some_and(|bytes| bytes.iter().all(u8::is_ascii_hexdigit)))
+            && !decoded.contains('\\')
+            && !decoded.chars().any(char::is_control),
+        "invalid control-plane.tunnel-base-path: malformed URL path"
+    );
+    anyhow::ensure!(
+        !decoded
+            .split('/')
+            .any(|segment| matches!(segment, "." | "..")),
+        "invalid control-plane.tunnel-base-path: dot segments are not allowed"
+    );
+    Ok(if raw == "/" {
+        raw
+    } else {
+        raw.trim_end_matches('/')
+    })
 }
 
 pub fn tunnel_id(id: &str) -> Result<&str> {

@@ -110,11 +110,12 @@ impl Control {
             url.host_str().is_some(),
             "control-plane.base-url must include scheme and host"
         );
-        url = config::endpoint(
-            &url,
-            cp.url_path.as_deref().unwrap_or_default(),
-            "v1/tunnels",
-        )?;
+        url = config::endpoint(&url, cp.url_path.as_deref().unwrap_or_default(), "")?;
+        url.set_path(&format!(
+            "{}{}",
+            url.path().trim_end_matches('/'),
+            cp.tunnel_base_path()?
+        ));
         url.path_segments_mut()
             .map_err(|_| anyhow::anyhow!("control plane URL cannot contain path segments"))?
             .pop_if_empty()

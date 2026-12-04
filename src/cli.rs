@@ -95,6 +95,13 @@ const SETTINGS: &[(&str, &str, &str, Kind, &str)] = &[
         "Path prefix before /v1 routes",
     ),
     (
+        "control-plane.tunnel-base-path",
+        "CONTROL_PLANE_TUNNEL_BASE_PATH",
+        "/control_plane/tunnel_base_path",
+        Text,
+        "Tunnel runtime path after control-plane.url-path; defaults to /v1/tunnels",
+    ),
+    (
         "control-plane.organization-id",
         "CONTROL_PLANE_ORGANIZATION_ID",
         "/control_plane/organization_id",
@@ -759,6 +766,9 @@ fn load(matches: &ArgMatches) -> Result<Config> {
                 }
                 if overridden("control-plane.residency") {
                     config.control_plane.residency = None;
+                }
+                if overridden("control-plane.tunnel-base-path") {
+                    config.control_plane.tunnel_base_path = None;
                 }
                 if overridden("forward-request-id") {
                     config.forward_request_id = Config::default().forward_request_id;
