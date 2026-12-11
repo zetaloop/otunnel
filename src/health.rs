@@ -4,13 +4,14 @@ use anyhow::{Context, Result};
 use axum::{
     Router,
     extract::State,
-    http::StatusCode,
+    http::{HeaderValue, Method, StatusCode},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{get, head},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::{Bytes, BytesMut};
 use futures_util::StreamExt;
+use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use url::Url;
@@ -25,6 +26,13 @@ use crate::{
 };
 
 mod snapshot;
+
+const DISCOVERY_PATH: &str = "/.well-known/tunnel-client";
+const FINGERPRINT_HEADER: &str = "x-tunnel-client-fingerprint";
+
+pub(crate) fn fingerprint(tunnel_id: &str) -> String {
+    crate::template::hex(&Sha256::digest(tunnel_id.trim()))
+}
 
 /// The optional local status service. Binding it is independent of starting a tunnel.
 pub struct Server {
@@ -70,6 +78,7 @@ impl Server {
             harpoon: self.harpoon.clone(),
         };
         let details = Router::new()
+            .route(DISCOVERY_PATH, head(discover))
             .route("/health", axum::routing::any(snapshot::health))
             .route("/health/{*component}", axum::routing::any(snapshot::health))
             .route("/api/status", axum::routing::any(snapshot::status))
@@ -121,6 +130,19 @@ async fn local(
         return (StatusCode::FORBIDDEN, "untrusted local request host\n").into_response();
     }
     next.run(request).await
+}
+
+async fn discover(State(state): State<Monitor>) -> impl IntoResponse {
+    (
+        StatusCode::NO_CONTENT,
+        [
+            ("cache-control", "no-store".to_owned()),
+            (
+                FINGERPRINT_HEADER,
+                fingerprint(&state.config.control_plane.tunnel_id),
+            ),
+        ],
+    )
 }
 
 async fn readiness(State(state): State<Monitor>) -> impl IntoResponse {
@@ -213,6 +235,12 @@ impl Target {
             .to_owned()
     }
     pub fn new(raw: &str) -> Result<Self> {
+        Self::open(raw, false)
+    }
+    pub(crate) fn local(raw: &str) -> Result<Self> {
+        Self::open(raw, true)
+    }
+    fn open(raw: &str, local: bool) -> Result<Self> {
         let base = Self::normalize(raw);
         anyhow::ensure!(!base.is_empty(), "health URL is empty");
         let (url, socket) = if let Some(encoded) = base.strip_prefix("http+unix://") {
@@ -222,10 +250,26 @@ impl Target {
         } else {
             (base.clone(), None)
         };
+        let origin = Url::parse(&url)?;
+        if local && socket.is_none() {
+            anyhow::ensure!(
+                matches!(origin.scheme(), "http" | "https")
+                    && origin.username().is_empty()
+                    && origin.password().is_none()
+                    && match origin.host() {
+                        Some(url::Host::Domain("localhost")) => true,
+                        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+                        Some(url::Host::Ipv6(ip)) => ip.to_canonical().is_loopback(),
+                        _ => false,
+                    },
+                "runtime discovery requires a local health URL"
+            );
+        }
         let client = Http::new(
-            Url::parse(&url)?,
+            origin,
             Options {
                 socket: socket.as_deref(),
+                direct: local,
                 ..Default::default()
             },
         )?;
@@ -233,12 +277,32 @@ impl Target {
             base,
             url,
             client,
-            follow_redirects: true,
+            follow_redirects: !local,
         })
     }
     pub fn follow_redirects(mut self, enabled: bool) -> Self {
         self.follow_redirects = enabled;
         self
+    }
+    pub(crate) async fn fingerprint(&self) -> Option<HeaderValue> {
+        let url = Url::parse(&format!("{}{DISCOVERY_PATH}", self.url)).ok()?;
+        let response = tokio::time::timeout(
+            Duration::from_millis(500),
+            self.client
+                .send(Method::HEAD, &url, Default::default(), Bytes::new()),
+        )
+        .await
+        .ok()?
+        .ok()?;
+        if response.status == StatusCode::NO_CONTENT {
+            response
+                .headers
+                .get(FINGERPRINT_HEADER)
+                .filter(|value| !value.is_empty())
+                .cloned()
+        } else {
+            None
+        }
     }
     pub async fn request(
         &self,

@@ -757,7 +757,7 @@ impl Manager {
             let process = processes.get(&name).cloned().unwrap_or_default();
             let local = inspect::local(&self.root, &name, &record, &process).await?;
             let classification =
-                if local["live_admin_ui"]["found"] == true || local["process_running"] == true {
+                if local["live_runtime"]["found"] == true || local["process_running"] == true {
                     "live_runtime"
                 } else if local["profile"]["exists"] == true {
                     "valid_profile"
@@ -768,7 +768,7 @@ impl Manager {
                 } else {
                     "stale_alias"
                 };
-            entries.push(json!({"alias":name,"tunnel_id":first(&[&record.tunnel_id,&process.tunnel_id]),"classification":classification,"profile":local["profile"],"runtime_state":local["runtime_state"],"live_runtime":local["live_admin_ui"],"cleanup_safe":classification == "stale_alias","cleanup_command":"otunnel runtimes cleanup --apply"}));
+            entries.push(json!({"alias":name,"tunnel_id":first(&[&record.tunnel_id,&process.tunnel_id]),"classification":classification,"profile":local["profile"],"runtime_state":local["runtime_state"],"live_runtime":local["live_runtime"],"cleanup_safe":classification == "stale_alias","cleanup_command":"otunnel runtimes cleanup --apply"}));
             if apply && classification == "stale_alias" {
                 aliases.remove(&name);
                 processes.remove(&name);

@@ -42,38 +42,20 @@ pub async fn probe(base: &str) -> Value {
     }
     probe
 }
-pub async fn fetch(base: &str, path: &str) -> Result<Value> {
-    let (code, body) = Target::new(base)?
+async fn fetch(target: &Target, path: &str) -> Result<Value> {
+    let (code, body) = target
         .request(path, Duration::from_millis(500), None)
         .await?;
     anyhow::ensure!(
         (200..300).contains(&code),
-        "GET {base}{path} returned HTTP {code}"
+        "GET {}{path} returned HTTP {code}",
+        target.base
     );
     Ok(serde_json::from_slice(&body)?)
 }
 async fn details(base: &str) -> Option<Value> {
-    if !base.starts_with("http+unix://") {
-        let url = url::Url::parse(base).ok()?;
-        if !url.username().is_empty()
-            || url.password().is_some()
-            || !matches!(url.scheme(), "http" | "https")
-        {
-            return None;
-        }
-        let host = url.host_str()?;
-        if host != "localhost"
-            && !host
-                .trim_matches(['[', ']'])
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback())
-        {
-            return None;
-        }
-    }
-    let (code, body) = Target::new(base)
+    let (code, body) = Target::local(base)
         .ok()?
-        .follow_redirects(false)
         .request(
             "/health/mcp",
             Duration::from_millis(500),
@@ -111,9 +93,11 @@ pub async fn local(root: &Root, alias: &str, record: &Alias, process: &Process) 
     let probe = probe(&raw_url).await;
     let mut live = json!({"found":false});
     let tunnel_id = super::first(&[&record.tunnel_id, &process.tunnel_id]);
-    if let Ok(files) = Files::open(root, "health", false)
+    if !tunnel_id.is_empty()
+        && let Ok(files) = Files::open(root, "health", false)
         && let Ok(names) = files.names()
     {
+        let fingerprint = crate::health::fingerprint(&tunnel_id);
         for path in names {
             if path.extension().is_none_or(|ext| ext != "url") {
                 continue;
@@ -123,14 +107,31 @@ pub async fn local(root: &Root, alias: &str, record: &Alias, process: &Process) 
             if base.is_empty() || base == string(&probe["base_url"]) {
                 continue;
             }
-            let Ok(status) = fetch(&base, "/api/status").await else {
+            let Ok(target) = Target::local(&base) else {
                 continue;
             };
-            if !tunnel_id.is_empty() && status["control_plane_tunnel_id"] != tunnel_id {
+            let discovered = target.fingerprint().await;
+            if discovered
+                .as_ref()
+                .is_some_and(|value| value.as_bytes() != fingerprint.as_bytes())
+            {
                 continue;
             }
-            let system = fetch(&base, "/api/system").await.unwrap_or(Value::Null);
-            live = json!({"found":true,"base_url":base,"ui_url":"","source_health_url_file":path,"match_reason":"control_plane_tunnel_id","status":status,"system":system});
+            let status = fetch(&target, "/api/status").await.unwrap_or(Value::Null);
+            let matches_id = status["control_plane_tunnel_id"] == tunnel_id;
+            let match_reason = if discovered.is_some() {
+                "tunnel_fingerprint"
+            } else if matches_id {
+                "control_plane_tunnel_id"
+            } else {
+                continue;
+            };
+            let mut runtime = json!({"found":true,"base_url":base,"ui_url":"","source_health_url_file":path,"match_reason":match_reason});
+            if matches_id {
+                runtime["status"] = status;
+                runtime["system"] = fetch(&target, "/api/system").await.unwrap_or(Value::Null);
+            }
+            live = runtime;
             break;
         }
     }
@@ -236,12 +237,17 @@ pub async fn local(root: &Root, alias: &str, record: &Alias, process: &Process) 
             ));
         }
     }
-    if !process.log_path.is_empty() && !running && !tmux && log["exists"] == true {
+    if !process.log_path.is_empty()
+        && !running
+        && !tmux
+        && live["found"] != true
+        && log["exists"] == true
+    {
         issues.push("runtime log exists but no active runtime is running".into());
     }
     if live["found"] == true && health["healthz"]["ok"] != true {
         issues.push(format!(
-            "recorded health URL looks stale; live admin UI was found at {}",
+            "recorded health URL looks stale; live runtime was found at {}",
             string(&live["base_url"])
         ));
     }
@@ -255,7 +261,7 @@ pub async fn local(root: &Root, alias: &str, record: &Alias, process: &Process) 
         ));
     }
     Ok(
-        json!({"runtime_state":runtime,"issues":issues,"profile":profile,"health":health,"effective_health":effective,"live_admin_ui":live,"control_plane_poll_health":poll,"log":log,
+        json!({"runtime_state":runtime,"issues":issues,"profile":profile,"health":health,"effective_health":effective,"live_runtime":live,"control_plane_poll_health":poll,"log":log,
         "tmux":{"session_name":super::first(&[&process.session_name, &session::session_name(root,alias)]),"running":tmux},"process_running":running || tmux}),
     )
 }
@@ -263,7 +269,7 @@ pub async fn local(root: &Root, alias: &str, record: &Alias, process: &Process) 
 fn poll_health(live: &Value) -> Value {
     let system = &live["system"];
     if system.is_null() {
-        return json!({"state":"unknown","reason":"no live admin UI system snapshot"});
+        return json!({"state":"unknown","reason":"no live runtime system snapshot"});
     }
     if let Some(routes) = system["proxy_health"].as_array() {
         for route in routes {
@@ -358,18 +364,19 @@ pub fn actions(
     remote_error: &str,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
-    if local["profile"]["exists"] != true {
+    let live = local["live_runtime"]["found"] == true;
+    if !live && local["profile"]["exists"] != true {
         actions.push(Action { id:"reconnect_missing_profile", command:repair(alias,record,process), reason:"the recorded runtime profile is missing, so reconnecting rewrites the profile and relaunches the managed runtime" });
     }
-    if process.alias.is_empty() || local["runtime_state"] == "stopped" {
+    if !live && (process.alias.is_empty() || local["runtime_state"] == "stopped") {
         actions.push(Action {
             id: "start_runtime",
             command: repair(alias, record, process),
             reason: "no managed runtime is currently running for this alias",
         });
     }
-    if local["live_admin_ui"]["found"] == true && local["health"]["healthz"]["ok"] != true {
-        actions.push(Action { id:"refresh_stale_health_url",command:format!("otunnel runtimes connect --alias {alias}"),reason:"the recorded health URL is stale but a live admin UI for the same tunnel was found" });
+    if live && local["health"]["healthz"]["ok"] != true {
+        actions.push(Action { id:"refresh_stale_health_url",command:format!("otunnel runtimes status {alias} --json"),reason:"verify the matching live runtime and refresh the stale health URL before reconnecting" });
     }
     if !matches!(
         string(&local["control_plane_poll_health"]["state"]),

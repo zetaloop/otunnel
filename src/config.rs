@@ -223,6 +223,7 @@ impl Config {
     fn scope(&self) -> Result<()> {
         let defaults = AdminUi::default();
         for (name, enabled) in [
+            ("admin_ui.enabled", self.admin_ui.enabled),
             ("admin_ui.allow_remote", self.admin_ui.allow_remote),
             ("admin_ui.open_browser", self.admin_ui.open_browser),
             ("admin_ui.base_path", !self.admin_ui.base_path.is_empty()),
@@ -778,6 +779,7 @@ settings!(Health {
     show_details: bool = false,
 });
 settings!(AdminUi {
+    enabled: bool = false,
     base_path: String = String::new(),
     public_origin: String = String::new(),
     allow_remote: bool = false,

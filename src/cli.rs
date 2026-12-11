@@ -425,6 +425,13 @@ const SETTINGS: &[(&str, &str, &str, Kind, &str)] = &[
         "Global outbound HTTP proxy",
     ),
     (
+        "admin-ui.enabled",
+        "ADMIN_UI_ENABLED",
+        "/admin_ui/enabled",
+        Boolean,
+        "Serve the admin UI",
+    ),
+    (
         "allow-remote-ui",
         "ALLOW_REMOTE_UI",
         "/admin_ui/allow_remote",
@@ -591,6 +598,7 @@ pub fn command() -> Command {
                             *name,
                             "allow-remote-ui"
                                 | "open-web-ui"
+                                | "admin-ui.enabled"
                                 | "admin-ui.log-buffer-events"
                                 | "harpoon.capture-payloads"
                         ))
@@ -911,8 +919,10 @@ fn load(matches: &ArgMatches) -> Result<Config> {
                     .with_context(|| format!("--{name} requires an unsigned integer"))?
             ),
             Boolean
-                if *name == "control-plane.exit-on-required-upgrade"
-                    && origin == Some(clap::parser::ValueSource::EnvVariable)
+                if matches!(
+                    *name,
+                    "control-plane.exit-on-required-upgrade" | "admin-ui.enabled"
+                ) && origin == Some(clap::parser::ValueSource::EnvVariable)
                     && arguments[0].is_empty() =>
             {
                 json!(false)
