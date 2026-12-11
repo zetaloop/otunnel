@@ -31,6 +31,7 @@ mod observation;
 mod routing;
 pub use error::StatusError;
 pub use observation::Upload;
+pub use routing::PollOrigin;
 
 #[derive(Clone, Serialize)]
 pub struct Channel {
@@ -97,7 +98,7 @@ pub struct Control {
     initial_poll_timeout: Duration,
     guard: Duration,
     learned_poll_ms: AtomicU64,
-    routing: Mutex<routing::State>,
+    routing: Arc<Mutex<routing::State>>,
     uses_proxy: bool,
     observations: watch::Sender<Observation>,
 }
@@ -210,7 +211,7 @@ impl Control {
             initial_poll_timeout: cp.initial_poll_timeout.0,
             guard: cp.poll_deadline_guardrail.0,
             learned_poll_ms: AtomicU64::new(0),
-            routing: Mutex::new(routing::State::default()),
+            routing: Arc::default(),
             uses_proxy,
             observations: watch::channel(Observation {
                 metrics,
@@ -451,6 +452,7 @@ impl Control {
             let mut received_headers = false;
             let mut response_status = 0;
             let mut correction = None;
+            let mut hint = None;
             let mut failed_destination = false;
             self.observations.send_modify(|state| {
                 state.poll_state = "polling";
@@ -518,8 +520,14 @@ impl Control {
                     }
                     return Ok::<_, anyhow::Error>(Err((status_error, headers)));
                 };
+                hint = routing::hint(&headers);
+                let origin = PollOrigin {
+                    state: Arc::downgrade(&self.routing),
+                    generation: route.generation,
+                };
                 for command in &mut commands {
                     command.polled_at = Some(received);
+                    command.poll_origin = Some(origin.clone());
                     if let Some(created) = command.created_at.filter(|created| created.year() > 1) {
                         let age = now()
                             - received.elapsed().as_secs_f64()
@@ -575,10 +583,14 @@ impl Control {
                 Err(_) => true,
                 _ => false,
             };
-            self.routing
-                .lock()
-                .expect("routing mutex poisoned")
-                .complete(&route, correction, connected, failed_destination);
+            {
+                let mut routing = self.routing.lock().expect("routing mutex poisoned");
+                if connected {
+                    routing.refresh(&route, hint, None);
+                } else {
+                    routing.fail(&route, correction, failed_destination);
+                }
+            }
             self.observations.send_modify(|state| {
                 state.connected = connected;
                 match &result {
@@ -669,12 +681,16 @@ impl Control {
                 headers.entry("x-client-request-id").or_insert(HeaderValue::try_from(id)?);
             }
             let url = self.endpoint("response")?;
+            let client = self.http.clone().logging(None);
+            let routing = command.poll_generation.map(|generation| {
+                (self.routing.lock().expect("routing mutex poisoned").snapshot(), generation)
+            });
             for attempt in 0..3 {
                 receipt.attempt(attempt != 0);
                 let mut attempt_trace = trace.map(|span| span.attempt(attempt + 1));
                 let response = timeout(self.poll_timeout + self.guard, async {
                     let response = self
-                        .request(&self.client(), Method::POST, &url, headers.clone(), body.clone())
+                        .request(&client, Method::POST, &url, headers.clone(), body.clone())
                         .await;
                     if let Some(span) = &mut attempt_trace {
                         let (status, outcome) = match &response {
@@ -708,7 +724,16 @@ impl Control {
                 }
                 let retry_headers = match response {
                     Ok(Ok((status, headers, error))) => {
-                        let Some(error) = error else { return Ok(status); };
+                        let Some(error) = error else {
+                            if status == 200
+                                && let Some((route, generation)) = &routing
+                                && let Some(hint) = routing::hint(&headers)
+                            {
+                                self.routing.lock().expect("routing mutex poisoned")
+                                    .refresh(route, Some(hint), Some(*generation));
+                            }
+                            return Ok(status);
+                        };
                         if attempt < 2
                             && (status == 429 || (reply.terminal() && matches!(status, 408 | 502 | 503 | 504)))
                         {
@@ -769,6 +794,7 @@ struct Correlation {
     client_request_id: Option<String>,
     created_at: Option<time::OffsetDateTime>,
     polled_at: Instant,
+    poll_generation: Option<u64>,
     request_kind: String,
     request_method: Option<String>,
 }
@@ -783,6 +809,11 @@ pub struct Delivery {
 }
 impl Delivery {
     pub fn new(control: Arc<Control>, command: &Command) -> Self {
+        let poll_generation = command
+            .poll_origin
+            .as_ref()
+            .filter(|origin| std::ptr::eq(origin.state.as_ptr(), Arc::as_ptr(&control.routing)))
+            .map(|origin| origin.generation);
         Self {
             trace: control.trace.command(command),
             control,
@@ -792,6 +823,7 @@ impl Delivery {
                 channel: command.channel.clone(),
                 created_at: command.created_at,
                 polled_at: command.polled_at.unwrap_or_else(Instant::now),
+                poll_generation,
                 request_kind: match command.command_type.as_str() {
                     "jsonrpc" => {
                         if command.jsonrpc.as_ref().is_some_and(|message| {

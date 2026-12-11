@@ -1,7 +1,25 @@
+use std::sync::{Mutex, Weak};
+
 use http::{HeaderMap, HeaderValue};
 use serde::{Deserialize, Deserializer};
 
 use crate::protocol::Json;
+
+pub(super) fn hint(headers: &HeaderMap) -> Option<HeaderValue> {
+    let mut values = headers.get_all("x-tunnel-shard-token").iter();
+    let mut token = values.next()?.clone();
+    let bytes = token.as_bytes();
+    if values.next().is_some()
+        || !(1..=4096).contains(&bytes.len())
+        || !bytes
+            .iter()
+            .all(|byte| (0x21..=0x7e).contains(byte) && *byte != b',')
+    {
+        return None;
+    }
+    token.set_sensitive(true);
+    Some(token)
+}
 
 #[derive(Clone)]
 pub(super) struct Correction {
@@ -41,17 +59,8 @@ impl Correction {
         if code.as_deref() != Some("wrong_cluster") {
             return Ok(None);
         }
-        let mut values = headers.get_all("x-tunnel-shard-token").iter();
-        let mut token = values.next().ok_or(())?.clone();
+        let token = hint(headers).ok_or(())?;
         let bytes = token.as_bytes();
-        if values.next().is_some()
-            || !(1..=4096).contains(&bytes.len())
-            || !bytes
-                .iter()
-                .all(|byte| (0x21..=0x7e).contains(byte) && *byte != b',')
-        {
-            return Err(());
-        }
         if let Some(copy) = metadata.shard_token {
             let copy: String = serde_json::from_str(copy.get()).map_err(|_| ())?;
             if copy.as_bytes() != bytes {
@@ -67,7 +76,6 @@ impl Correction {
         if revision > 9_007_199_254_740_991 {
             return Err(());
         }
-        token.set_sensitive(true);
         Ok(Some(Self { revision, token }))
     }
 }
@@ -79,11 +87,19 @@ pub(super) struct State {
     accepted: Option<Correction>,
     failures: u8,
     corrections: u8,
+    min_poll_generation: u64,
+    min_command_generation: u64,
 }
 
 pub(super) struct Attempt {
-    generation: u64,
+    pub generation: u64,
     pub token: Option<HeaderValue>,
+}
+
+#[derive(Clone)]
+pub struct PollOrigin {
+    pub(super) state: Weak<Mutex<State>>,
+    pub(super) generation: u64,
 }
 
 impl State {
@@ -94,25 +110,53 @@ impl State {
         }
     }
 
-    pub fn complete(
+    pub fn refresh(
+        &mut self,
+        attempt: &Attempt,
+        hint: Option<HeaderValue>,
+        command_generation: Option<u64>,
+    ) {
+        let hint = hint.filter(|hint| attempt.token.as_ref() != Some(hint));
+        if let Some(generation) = command_generation {
+            if hint.is_none() || generation < self.min_command_generation {
+                return;
+            }
+        } else {
+            if attempt.generation < self.min_poll_generation {
+                return;
+            }
+            self.min_poll_generation = attempt.generation + 1;
+            self.failures = 0;
+            self.corrections = 0;
+        }
+        if self.generation != attempt.generation {
+            return;
+        }
+        self.generation += 1;
+        if let Some(hint) = hint {
+            self.token = Some(hint);
+            self.min_command_generation = command_generation.unwrap_or(attempt.generation);
+        }
+    }
+
+    pub fn fail(
         &mut self,
         attempt: &Attempt,
         correction: Option<Correction>,
-        available: bool,
         failed_destination: bool,
     ) {
-        if self.generation != attempt.generation
-            || (correction.is_none() && !available && !failed_destination)
+        if attempt.generation < self.min_poll_generation
+            || (correction.is_none()
+                && (!failed_destination || self.generation != attempt.generation))
         {
             return;
         }
         self.generation += 1;
-        if available {
-            self.failures = 0;
-            self.corrections = 0;
-        } else if let Some(correction) = correction {
+        self.min_poll_generation = self.generation;
+        if let Some(correction) = correction {
             self.failures = 0;
             self.corrections += 1;
+            let revision = correction.revision;
             match &self.accepted {
                 Some(accepted) if correction.revision < accepted.revision => {}
                 Some(accepted) if correction.revision == accepted.revision => {
@@ -127,11 +171,20 @@ impl State {
                 self.token = None;
                 self.corrections = 0;
             }
-        } else if failed_destination && attempt.token.is_some() {
+            if self.token.is_none()
+                || self
+                    .accepted
+                    .as_ref()
+                    .is_some_and(|accepted| accepted.revision == revision)
+            {
+                self.min_command_generation = self.generation;
+            }
+        } else if attempt.token.is_some() {
             self.failures += 1;
             if self.failures == 3 {
                 self.token = None;
                 self.failures = 0;
+                self.min_command_generation = self.generation;
             }
         }
     }

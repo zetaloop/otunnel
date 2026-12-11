@@ -63,6 +63,8 @@ pub struct Command {
     pub created_at: Option<time::OffsetDateTime>,
     #[serde(skip)]
     pub polled_at: Option<tokio::time::Instant>,
+    #[serde(skip)]
+    pub poll_origin: Option<crate::control::PollOrigin>,
     pub shard_token: String,
     pub command_type: String,
     #[serde(default = "crate::config::main_channel", deserialize_with = "nullable")]
