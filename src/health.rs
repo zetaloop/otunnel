@@ -110,12 +110,15 @@ async fn local(
     request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if peer.remote != "local" && !crate::listener::loopback_address(&peer.remote) {
+    if !peer.is_local() {
         return (
             StatusCode::FORBIDDEN,
             "runtime details are restricted to loopback or a Unix socket\n",
         )
             .into_response();
+    }
+    if !peer.local_host(&request) {
+        return (StatusCode::FORBIDDEN, "untrusted local request host\n").into_response();
     }
     next.run(request).await
 }

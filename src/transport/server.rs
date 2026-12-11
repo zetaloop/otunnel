@@ -79,21 +79,13 @@ async fn access(
     next: Next,
 ) -> Response {
     if let Some(message) = server.local_only
-        && peer.remote != "local"
-        && !loopback_address(&peer.remote)
+        && !peer.is_local()
     {
         return mcp_error(StatusCode::FORBIDDEN, message);
     }
-    let host = request
-        .headers()
-        .get("host")
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default();
-    if peer.remote != "local" && loopback_address(&peer.local) && !loopback_address(host) {
-        return mcp_error(
-            StatusCode::FORBIDDEN,
-            &format!("Forbidden: invalid Host header {host:?}"),
-        );
+    if (server.local_only.is_some() || loopback_address(&peer.local)) && !peer.local_host(&request)
+    {
+        return mcp_error(StatusCode::FORBIDDEN, "untrusted local request host");
     }
     let version = request
         .headers()

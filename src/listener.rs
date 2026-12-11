@@ -1,37 +1,71 @@
-use std::{io, path::PathBuf, time::Duration};
+use std::{
+    io,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    num::NonZeroU16,
+    path::PathBuf,
+    time::Duration,
+};
 
 use anyhow::{Context, Result};
-use axum::extract::connect_info::Connected;
+use axum::extract::{Request, connect_info::Connected};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use tokio::net::TcpListener;
 use url::Url;
 
 use crate::{config::Health, net::Io};
 
-pub(crate) fn loopback_address(value: &str) -> bool {
-    let host = if let Some(value) = value.strip_prefix('[') {
-        value.split_once(']').map_or(value, |(host, _)| host)
-    } else if value
-        .as_bytes()
-        .iter()
-        .filter(|byte| **byte == b':')
-        .count()
-        == 1
-    {
-        value.split_once(':').map_or(value, |(host, _)| host)
+pub(crate) fn loopback_address(address: &str) -> bool {
+    address
+        .parse::<SocketAddr>()
+        .is_ok_and(|address| address.ip().to_canonical().is_loopback())
+}
+
+fn local_authority(authority: &str) -> bool {
+    let (host_is_local, suffix) = if let Some(address) = authority.strip_prefix('[') {
+        let Some((host, suffix)) = address.split_once(']') else {
+            return false;
+        };
+        (
+            host.parse::<Ipv6Addr>()
+                .is_ok_and(|ip| IpAddr::V6(ip).to_canonical().is_loopback()),
+            suffix,
+        )
     } else {
-        value
+        let host = authority.split(':').next().unwrap_or_default();
+        let suffix = &authority[host.len()..];
+        let host = host.strip_suffix('.').unwrap_or(host);
+        (
+            host.eq_ignore_ascii_case("localhost")
+                || host.parse::<Ipv4Addr>().is_ok_and(|ip| ip.is_loopback()),
+            suffix,
+        )
     };
-    host == "localhost"
-        || host
-            .parse::<std::net::IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+    host_is_local
+        && (suffix.is_empty()
+            || suffix.strip_prefix(':').is_some_and(|port| {
+                port.bytes().all(|byte| byte.is_ascii_digit()) && port.parse::<NonZeroU16>().is_ok()
+            }))
 }
 
 #[derive(Clone, Debug)]
 pub(crate) struct Peer {
     pub remote: String,
     pub local: String,
+}
+impl Peer {
+    pub fn is_local(&self) -> bool {
+        self.remote == "local" || loopback_address(&self.remote)
+    }
+
+    pub fn local_host(&self, request: &Request) -> bool {
+        self.remote == "local"
+            || request
+                .uri()
+                .authority()
+                .map(http::uri::Authority::as_str)
+                .or_else(|| request.headers().get("host")?.to_str().ok())
+                .is_some_and(local_authority)
+    }
 }
 impl Connected<axum::serve::IncomingStream<'_, Listener>> for Peer {
     fn connect_info(stream: axum::serve::IncomingStream<'_, Listener>) -> Self {
@@ -71,17 +105,13 @@ impl Listener {
             .map(|(host, _)| host)
             .unwrap_or("")
             .trim_matches(['[', ']']);
-        let host = if host.is_empty()
-            || host
-                .parse::<std::net::IpAddr>()
-                .is_ok_and(|ip| ip.is_unspecified())
-        {
-            "localhost"
-        } else {
-            host
-        };
         let mut url = Url::parse("http://localhost")?;
-        url.set_host(Some(host))?;
+        if bound.ip().to_canonical().is_loopback() && !host.eq_ignore_ascii_case("localhost") {
+            url.set_ip_host(bound.ip())
+                .map_err(|_| anyhow::anyhow!("invalid health host"))?;
+        } else if !host.is_empty() && !host.parse::<IpAddr>().is_ok_and(|ip| ip.is_unspecified()) {
+            url.set_host(Some(host))?;
+        }
         url.set_port(Some(bound.port()))
             .map_err(|_| anyhow::anyhow!("invalid health port"))?;
         Ok((
